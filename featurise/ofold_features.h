@@ -935,8 +935,10 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
     if (ch.kind == "dna" || !ch.hasUnpaired || ch.unpaired.empty()) continue;
     Pool pool;
     pool.u = readA3m(ch.unpaired);
+    if (pool.u.seqs[0].size() != ch.codes.size()) throw std::runtime_error("OFold: an unpaired A3M row's width is not its chain's");
     if (ch.kind == "protein" && ch.hasPaired && !ch.paired.empty()) pool.p = readA3m(ch.paired);
     else { pool.p.seqs = {pool.u.seqs[0]}; pool.p.dels = {pool.u.dels[0]}; }
+    if (pool.p.seqs[0].size() != ch.codes.size()) throw std::runtime_error("OFold: a paired A3M row's width is not its chain's");
     pools.emplace(ci, std::move(pool));
   }
   std::vector<int> token, dele;
@@ -996,7 +998,6 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
         if (r >= 0) {
           const A3m& src = isPaired[s][j] ? pool.p : pool.u;
           row = &src.seqs[r]; dl = &src.dels[r];
-          if (row->size() != pool.u.seqs[0].size()) throw std::runtime_error("OFold: a paired A3M row's width is not its chain's");
         }
         for (int t : chainTokens[c]) {
           const int at = position[t];
