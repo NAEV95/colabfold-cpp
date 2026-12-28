@@ -5,6 +5,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -159,18 +160,30 @@ inline Template dropAtoms(const Template& t, const std::vector<std::string>& dro
 
 inline bool isLeavingAtomDonor(const std::string& text, const std::vector<std::string>& bondAtomNames) {
   CifLoop loop = loopOf(text, "_chem_comp_atom");
-  auto col = [&](const std::string& name) { return std::find(loop.columns.begin(), loop.columns.end(), name) - loop.columns.begin(); };
+  auto col = [](const CifLoop& l, const std::string& name) -> int {
+    auto it = std::find(l.columns.begin(), l.columns.end(), name);
+    return it == l.columns.end() ? -1 : (int)(it - l.columns.begin());
+  };
+  const int cSym = col(loop, "type_symbol");
+  const int cLeave = col(loop, "pdbx_leaving_atom_flag");
+  const int cId = col(loop, "atom_id");
+  if (cSym < 0 || cLeave < 0 || cId < 0) return false;
   std::set<std::string> leaving;
   for (auto& row : loop.rows) {
-    std::string sym = upper(row[col("type_symbol")]);
-    if (row[col("pdbx_leaving_atom_flag")] == "Y" && sym != "H" && sym != "D") leaving.insert(row[col("atom_id")]);
+    if ((size_t)cSym >= row.size() || (size_t)cLeave >= row.size() || (size_t)cId >= row.size()) continue;
+    std::string sym = upper(row[cSym]);
+    if (row[cLeave] == "Y" && sym != "H" && sym != "D") leaving.insert(row[cId]);
   }
+  if (leaving.empty()) return false;
   CifLoop bonds = loopOf(text, "_chem_comp_bond");
-  auto b1 = std::find(bonds.columns.begin(), bonds.columns.end(), "atom_id_1") - bonds.columns.begin();
-  auto b2 = std::find(bonds.columns.begin(), bonds.columns.end(), "atom_id_2") - bonds.columns.begin();
+  const int b1 = col(bonds, "atom_id_1");
+  const int b2 = col(bonds, "atom_id_2");
+  if (b1 < 0 || b2 < 0) return false;
   std::set<std::string> names(bondAtomNames.begin(), bondAtomNames.end());
-  for (auto& row : bonds.rows)
+  for (auto& row : bonds.rows) {
+    if ((size_t)b1 >= row.size() || (size_t)b2 >= row.size()) continue;
     if ((names.count(row[b1]) && leaving.count(row[b2])) || (names.count(row[b2]) && leaving.count(row[b1]))) return true;
+  }
   return false;
 }
 
@@ -371,20 +384,33 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
   if (!text(json.get("userCCDPath")).empty()) throw std::runtime_error("BioEmu2: userCCDPath is not read - inline it as userCCD");
   if (const Json* list = json.get("constraints"); !Json::absent(list) && !list->a.empty())
     throw std::runtime_error("BioEmu2: a job's constraints are not read - remove them and give the contacts with --contacts");
+  // (`"sequences": []` was a fold of 0 tokens, exit 0, with an output directory written)
+  if (sequences->a.empty()) throw std::runtime_error("BioEmu2: the job has no sequences");
   std::set<std::string> proteins; bool pairedPath = false;
+  std::set<std::string> named;
   for (auto& entry : sequences->a) {
+    const std::string where = "sequences[" + std::to_string(&entry - sequences->a.data()) + "]";
+    if (!entry.isObject() || entry.o.size() != 1)
+      throw std::runtime_error("BioEmu2: " + where + " has " + std::to_string(entry.o.size())
+                               + " keys, and an entry names one kind of chain");
     const std::string& kind = entry.o.at(0).first;
     const Json& e = entry.o.at(0).second;
     std::vector<std::string> ids;
     const Json* id = e.get("id");
     if (id && id->isArray()) for (auto& i : id->a) ids.push_back(i.s);
     else if (id) ids.push_back(id->s);
+    if (ids.empty()) throw std::runtime_error("BioEmu2: " + where + " (" + kind + ") has no id");
     for (auto& cid : ids) {
+      // (every table here is keyed by the id, so two chains sharing one took each other's records)
+      if (cid.empty() || !named.insert(cid).second)
+        throw std::runtime_error("BioEmu2: chain id \"" + cid + "\" names two chains, or none");
       Chain c;
       c.id = cid;
       c.kind = kind;
       if (kind == "protein" || kind == "rna" || kind == "dna") {
         c.sequence = text(e.get("sequence"));
+        if (c.sequence.empty())
+          throw std::runtime_error("BioEmu2: " + where + " (" + kind + ") has no sequence");
         if (kind == "protein") {
           if (!a3mGiven && !text(e.get("unpairedMsaPath")).empty())
             throw std::runtime_error("BioEmu2: unpairedMsaPath is not read - inline the alignment instead, or give it with --a3m");
@@ -392,19 +418,43 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
           if (!Json::absent(e.get("unpairedMsa"))) { c.hasUnpaired = true; c.unpairedMsa = e.get("unpairedMsa")->s; }
           if (!Json::absent(e.get("pairedMsa"))) { c.hasPaired = true; c.pairedMsa = e.get("pairedMsa")->s; }
         }
-        const Json* mods = e.get("modifications");
-        if (!Json::absent(mods))
-          for (auto& m : mods->a) {
-            const std::string field = kind == "protein" ? "ptmPosition" : "basePosition";
+        if (const Json* mods = e.get("modifications"); !Json::absent(mods)) {
+          if (!mods->isArray())
+            throw std::runtime_error("BioEmu2: modifications of chain " + cid + " must be an array");
+          const std::string field = kind == "protein" ? "ptmPosition" : "basePosition";
+          const std::string type = kind == "protein" ? "ptmType" : "modificationType";
+          std::set<int> positions;
+          for (const auto& m : mods->a) {
             const Json* at = m.get(field);
-            if (at == nullptr || !at->isNumber() || at->n < 1 || at->n > (double)c.sequence.size())
+            if (at == nullptr || !at->isNumber() || !jsIsInteger(at->n) || at->n < 1 || at->n > (double)c.sequence.size())
               throw std::runtime_error("BioEmu2: a modification of chain " + cid + " needs a " + field + ", a number from 1 to " + std::to_string(c.sequence.size()));
-            c.modifications.push_back({text(m.get(kind == "protein" ? "ptmType" : "modificationType")), (int)at->n});
+            if (!positions.insert((int)at->n).second)
+              throw std::runtime_error("BioEmu2: two modifications on residue "
+                                       + std::to_string((int)at->n) + " of chain " + cid);
+            const Json* code = m.get(type);
+            if (!code || !code->isString() || trimWs(code->s).empty())
+              throw std::runtime_error("BioEmu2: a modification of chain " + cid + " needs a nonempty " + type);
+            c.modifications.push_back({code->s, (int)at->n});
           }
+        }
       } else if (kind == "ligand") {
-        const Json* codes = e.get("ccdCodes");
-        if (!Json::absent(codes) && codes->isArray()) for (auto& k : codes->a) c.ccdCodes.push_back(k.s);
-        if (!Json::absent(e.get("smiles"))) { c.hasSmiles = true; c.smiles = e.get("smiles")->s; }
+        if (const Json* codes = e.get("ccdCodes"); !Json::absent(codes)) {
+          if (!codes->isArray())
+            throw std::runtime_error("BioEmu2: ccdCodes of chain " + cid + " must be an array");
+          for (const auto& k : codes->a) {
+            if (!k.isString() || trimWs(k.s).empty())
+              throw std::runtime_error("BioEmu2: chain " + cid + " needs a nonempty string for each CCD code");
+            c.ccdCodes.push_back(k.s);
+          }
+        }
+        if (const Json* smiles = e.get("smiles"); !Json::absent(smiles)) {
+          if (!smiles->isString() || trimWs(smiles->s).empty())
+            throw std::runtime_error("BioEmu2: smiles of chain " + cid + " must be a nonempty string");
+          c.hasSmiles = true;
+          c.smiles = smiles->s;
+        }
+        if (c.hasSmiles ? !c.ccdCodes.empty() : c.ccdCodes.empty())
+          throw std::runtime_error("BioEmu2: " + where + " (ligand) is its ccdCodes or its smiles, one of them");
       } else {
         throw std::runtime_error("BioEmu2: a " + kind + " entry is not an input it takes");
       }
@@ -444,7 +494,9 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
                                    + e->chain + " has " + std::to_string(residues) + " residue" + (residues == 1 ? "" : "s")
                                    + ", not " + std::to_string(e->residue));
       }
-      const bool single = !Json::absent(orders) && orders->a.at(i).s == "sing" &&
+      std::string order = Json::absent(orders) ? std::string() : orders->a.at(i).s;
+      for (auto& ch : order) ch = (char)std::tolower((unsigned char)ch);
+      const bool single = order == "sing" &&
                           (Json::absent(types) || types->a.at(i).s == "covale");
       const Chain* c = chainNamed(a.chain);
       if (isTopology && single && a.chain == b.chain && letter(c, a.residue) && letter(c, b.residue) &&

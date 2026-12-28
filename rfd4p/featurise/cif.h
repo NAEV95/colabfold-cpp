@@ -82,7 +82,7 @@ inline vector<Token> tokenize(const string& text, bool strict = false) {
     }
     const char ch = text[i];
     if (ch == '\n' || ch == '\r') { atLineStart = true; ++i; continue; }
-    if (ch == ' ' || ch == '\t') { ++i; continue; }
+    if (ch == ' ' || ch == '\t') { atLineStart = false; ++i; continue; }
     atLineStart = false;
     if (ch == '#') {
       while (i < n && text[i] != '\n' && text[i] != '\r') ++i;

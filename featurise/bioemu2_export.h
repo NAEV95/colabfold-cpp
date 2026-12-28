@@ -350,11 +350,7 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   std::map<std::string, std::string> user;
   if (const Json* u = json.get("userCCD"); u && u->isString()) {
     const std::string& text = u->s;
-    std::vector<size_t> starts;
-    for (size_t at = 0; at < text.size(); at = text.find('\n', at), at = at == std::string::npos ? text.size() : at + 1)
-      if (text.compare(at, 5, "data_") == 0) starts.push_back(at);
-    for (size_t i = 0; i < starts.size(); ++i) {
-      std::string block = text.substr(starts[i], (i + 1 < starts.size() ? starts[i + 1] : text.size()) - starts[i]);
+    for (const auto& block : splitCifDataBlocks(text)) {
       std::string code = upper(stripQuotes(cifValue(block, "_chem_comp.id")));
       if (!code.empty()) user[code] = block;
     }

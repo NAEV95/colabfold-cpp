@@ -217,9 +217,9 @@ inline bool pairA3msBySpecies(const std::vector<std::string>& texts, bool anyLet
 
 // That pairing written back into each chain's own A3Ms, for the pools that read row k of every chain as one organism; a
 // hit with no partner joins its chain's unpaired rows. Only for raw hit lists: some row names two species, and the depths
-// are unequal (unless the pool refuses those) or at the pipeline's cap. Anything else stays as given, and returns false
+// are unequal or at the pipeline's cap. Anything else stays as given, and returns false
 // (training: the lists are known to be raw, so either a row of two species or unequal depths is enough)
-inline bool rowAlignBySpecies(const std::vector<std::vector<int>>& picked, bool refusesUnequal, bool training,
+inline bool rowAlignBySpecies(const std::vector<std::vector<int>>& picked, bool prependUnpaired, bool training,
                               std::vector<std::string>& paired, std::vector<std::string>& unpaired) {
   const int pipelineCap = 50000;             // (AF3's data/pipeline.py: its UniProt search's max_sequences)
   std::vector<A3m> al;
@@ -234,7 +234,7 @@ inline bool rowAlignBySpecies(const std::vector<std::vector<int>>& picked, bool 
       mixed = !species.empty() && speciesOf.emplace(row, species).first->second != species;
     }
   }
-  if (training ? !mixed && depths.size() < 2 : !mixed || (depths.size() > 1 ? refusesUnequal : *depths.begin() < pipelineCap)) return false;
+  if (training ? !mixed && depths.size() < 2 : !mixed || (depths.size() == 1 && *depths.begin() < pipelineCap)) return false;
   for (size_t c = 0; c < al.size(); ++c) {
     const A3m& a = al[c];
     if (a.depth < 2) continue;
@@ -245,8 +245,19 @@ inline bool rowAlignBySpecies(const std::vector<std::vector<int>>& picked, bool 
       paired[c] += row[c] < 0 ? ">-\n" + std::string(a.length, '-') + "\n" : record(row[c]);
       used.insert(row[c]);
     }
+    std::string later;
+    if (prependUnpaired) {
+      bool extra = false;
+      for (int row = 1; row < a.depth; ++row) if (!used.count(row)) { extra = true; break; }
+      if (!extra) continue;
+      later.swap(unpaired[c]);
+    }
     unpaired[c] += unpaired[c].empty() ? record(0) : "\n";
     for (int row = 1; row < a.depth; ++row) if (!used.count(row)) unpaired[c] += record(row);
+    if (!later.empty()) {
+      if (later.front() != '\n') unpaired[c] += '\n';
+      unpaired[c] += later;
+    }
   }
   return true;
 }

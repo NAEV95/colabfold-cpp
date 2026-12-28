@@ -86,13 +86,9 @@ struct ComponentSource {
   bool rdkitBonds = false;           // boltz2: the dictionary's bonds typed by RDKit's aromaticity
   explicit ComponentSource(const Args& args) : file(args.option("ccd")), annotated(args.has("annotated-topology")) {}
   void addUserCcd(const std::string& text) {
-    std::vector<size_t> starts;
-    for (size_t at = 0; at < text.size(); at = text.find('\n', at), at = at == std::string::npos ? text.size() : at + 1)
-      if (text.compare(at, 5, "data_") == 0) starts.push_back(at);
-    // text.split(/^(?=data_)/m): the piece before the first data_ is a block too, kept only if it starts with data_
-    for (size_t i = 0; i < starts.size(); ++i) {
-      std::string block = text.substr(starts[i], (i + 1 < starts.size() ? starts[i + 1] : text.size()) - starts[i]);
+    for (const auto& block : splitCifDataBlocks(text)) {
       Component c = parseCcdComponent(block, annotated);
+      c.fromUser = true;
       user[upper(c.code)] = c;
     }
   }
@@ -906,13 +902,20 @@ inline Af3Export exportAf3(const Args& args) {
   FeaturiseOptions o;
   if (D.atomizeLigandBonded) o.chainIds = out.chainIds;
   std::string kinds = args.option("kinds");
+  std::map<int, std::map<std::string, std::string>> smilesRenames;
   auto smilesLigand = [&](std::string smiles, const std::string& code) {
     if ((int)(allChains.size() + o.ligands.size()) + 1 == affinityAsym) {
       const std::string written = smiles;
       smiles = chem::standardisedSmiles(smiles);
       if (smiles != written) out.said.push_back("affinity: the binder standardised as Boltz-2 does, " + written + " -> " + smiles);
     }
-    o.ligands.push_back(D.canonicalSmilesNames ? chem::canonicallyNamed(chem::smilesComponent(smiles, code)) : chem::smilesComponent(smiles, code));
+    if (D.canonicalSmilesNames) {
+      std::map<std::string, std::string> rename;
+      o.ligands.push_back(chem::canonicallyNamed(chem::smilesComponent(smiles, code), &rename));
+      smilesRenames[(int)o.ligands.size() - 1] = std::move(rename);
+    } else {
+      o.ligands.push_back(chem::smilesComponent(smiles, code));
+    }
   };
   if (haveJob) {
     for (auto& l : request.ligands) {
@@ -929,6 +932,9 @@ inline Af3Export exportAf3(const Args& args) {
     std::string k;
     for (size_t i = 0; i < request.chainKinds.size(); ++i) k += (i ? "," : "") + request.chainKinds[i];
     kinds = k;
+    const int polymerCount = (int)splitNonEmpty(sequence, ':').size();
+    remapSmilesBondAtoms(request.bonds, polymerCount, smilesRenames);
+    remapSmilesBondAtoms(request.coordinationBonds, polymerCount, smilesRenames);
     o.bonds = request.bonds;
     o.coordinationBonds = request.coordinationBonds;
   }
@@ -941,8 +947,14 @@ inline Af3Export exportAf3(const Args& args) {
       smilesLigand(s, ligandName(at));
     }
   }
+  // (two --modify entries on one residue: the later replaced the earlier in silence. A job's are refused in entityProblem)
+  const size_t modifyFrom = o.modifications.size();
   for (auto& spec : splitNonEmpty(args.option("modify"), ',')) {
     const ChainModification m = modifySpec(spec, sequence);
+    for (size_t k = modifyFrom; k < o.modifications.size(); ++k)
+      if (o.modifications[k].chain == m.chain && o.modifications[k].position == (int)m.position)
+        throw std::runtime_error("--modify=" + spec + ": two modifications on residue " + jsNumber(m.position)
+                                 + " of chain " + std::to_string(m.chain));
     o.modifications.push_back({m.chain, (int)m.position, components.get(m.code)});
   }
   if (!kinds.empty()) o.chainKinds = splitOn(kinds, ',');
@@ -1392,12 +1404,13 @@ inline Af3Export exportAf3(const Args& args) {
   // (the job's declared bonds as LINK records, as export-model.mjs passes them to toPdb)
   batch.asymId = batch.outputAsymId;
   applyOutputResidueNumbering(batch, request, numbering.output);
-  try { out.pdb = pdbTemplateText(batch, haveJob ? &request.bonds : nullptr, &out.chainIds); }
-  catch (const std::exception& e) { out.said.push_back(std::string("no PDB template (") + e.what() + "); the native writer will name residues itself"); }
   // helixfold3 predicts every polymer residue's OXT and OP3 (dropTerminalAtoms "s:all") and WRITES an OXT only at a chain's
   // last residue and an OP3 only at its first (its output label mask, helixfold/infer_scripts; colabfold-jax
-  // confidences.helixfold3_written_atoms): the template's other terminal atoms go, so neither writer emits them
-  if (dialectRow(familyName).name == "helixfold3" && !out.pdb.empty()) out.pdb = hf3WrittenAtoms(out.pdb);
+  // confidences.helixfold3_written_atoms): filter directly on Batch asymId and sequence position so 5-digit/non-monotonic
+  // residue labels and >62 wrapped PDB chain letters keep exact terminal atoms.
+  const bool hf3TerminalOnly = dialectRow(familyName).name == "helixfold3";
+  try { out.pdb = pdbTemplateText(batch, haveJob ? &request.bonds : nullptr, &out.chainIds, hf3TerminalOnly); }
+  catch (const std::exception& e) { out.said.push_back(std::string("no PDB template (") + e.what() + "); the native writer will name residues itself"); }
   for (auto& sp : batch.ligandSpans) out.components += std::to_string(sp.from) + " " + std::to_string(sp.count) + " " + sp.code + "\n";
   for (auto& sp : batch.modifiedSpans) out.components += std::to_string(sp.from) + " " + std::to_string(sp.count) + " " + sp.code + "\n";
   return out;

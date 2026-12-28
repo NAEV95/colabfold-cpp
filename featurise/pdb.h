@@ -68,7 +68,8 @@ inline std::vector<std::string> pdbLinkRecords(const std::vector<std::string>& r
 // `ids`: the job's chain ids in asym order (chainIdsByAsym). A record holds one character of chain, so they name the
 // chains only when every one is a single letter; otherwise (and for a --sequence input) the positional letters.
 inline std::string pdbText(const Batch& b, const std::vector<float>& positions,
-                           const std::vector<DeclaredBond>* links = nullptr, const std::vector<std::string>* ids = nullptr) {
+                           const std::vector<DeclaredBond>* links = nullptr, const std::vector<std::string>* ids = nullptr,
+                           bool hf3TerminalOnly = false) {
   static const std::map<char, std::string> THREE = {{'A', "ALA"}, {'R', "ARG"}, {'N', "ASN"}, {'D', "ASP"}, {'C', "CYS"},
     {'Q', "GLN"}, {'E', "GLU"}, {'G', "GLY"}, {'H', "HIS"}, {'I', "ILE"}, {'L', "LEU"}, {'K', "LYS"}, {'M', "MET"},
     {'F', "PHE"}, {'P', "PRO"}, {'S', "SER"}, {'T', "THR"}, {'W', "TRP"}, {'Y', "TYR"}, {'V', "VAL"}};
@@ -90,6 +91,19 @@ inline std::string pdbText(const Batch& b, const std::vector<float>& positions,
   std::vector<std::string> lines;
   std::map<std::string, std::string> headOf;     // (asym, residue, atom) -> its record's head, for the LINK records
   std::map<int, int> serialOfToken;
+  // Keep the true chain and sequence position until terminal atoms have been selected.
+  std::map<int, std::pair<int, int>> hf3Span;
+  auto position = [&](int t) { return b.residueOfToken[t] >= 0 ? b.residueOfToken[t] : t; };
+  if (hf3TerminalOnly) for (int t = 0; t < b.tokens; ++t) {
+    if (componentOf.count(t)) continue;
+    for (int a = 0; a < b.dense; ++a) if (b.predDenseAtomMask[(size_t)t * b.dense + a]) {
+      const int pos = position(t);
+      auto& span = hf3Span.emplace(b.asymId[t], std::make_pair(pos, pos)).first->second;
+      span.first = std::min(span.first, pos);
+      span.second = std::max(span.second, pos);
+      break;
+    }
+  }
   int serial = 1;
   for (int token = 0; token < b.tokens; ++token) {
     auto ligand = componentOf.find(token);
@@ -98,6 +112,10 @@ inline std::string pdbText(const Batch& b, const std::vector<float>& positions,
       if (!b.predDenseAtomMask[slot]) continue;
       if (ligand != componentOf.end() && atom == 0) serialOfToken[token] = serial;
       std::string name = atomName(slot);
+      if (hf3TerminalOnly && ligand == componentOf.end() && (name == "OXT" || name == "OP3")) {
+        const auto& span = hf3Span.at(b.asymId[token]);
+        if (position(token) != (name == "OXT" ? span.second : span.first)) continue;
+      }
       int residue = b.residueOfToken[token];
       std::string resName;
       if (ligand != componentOf.end()) resName = ligand->second;
@@ -168,10 +186,10 @@ inline std::string pdbText(const Batch& b, const std::vector<float>& positions,
 
 // the exporter's template.pdb: each atom's dense slot as its x coordinate
 inline std::string pdbTemplateText(const Batch& b, const std::vector<DeclaredBond>* links = nullptr,
-                                   const std::vector<std::string>* ids = nullptr) {
+                                   const std::vector<std::string>* ids = nullptr, bool hf3TerminalOnly = false) {
   std::vector<float> slots((size_t)b.tokens * b.dense * 3, 0.0f);
   for (size_t i = 0; i < (size_t)b.tokens * b.dense; ++i) slots[i * 3] = (float)i;
-  return pdbText(b, slots, links, ids);
+  return pdbText(b, slots, links, ids, hf3TerminalOnly);
 }
 
 // helixfold3's written atoms: of a template.pdb's polymer (ATOM) records, an OXT only at its chain's last residue and an

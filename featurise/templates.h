@@ -8,8 +8,10 @@
 #include <array>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -144,6 +146,12 @@ inline TemplateStructure chainResidues(const std::string& text, const std::strin
     auto slice = [&](size_t a, size_t b) { return a >= line.size() ? std::string() : line.substr(a, b - a); };
     std::string record = slice(0, 6);
     if (record != "ATOM  " && record != "HETATM") { if (end == text.size()) break; continue; }
+    // (a blank coordinate column is no position: read as Number("") it was 0, and the atom sat at the origin. Skipped, as
+    // an mmCIF's "?" is in residuesFromCif - a record cut short before the columns too)
+    if (trimWs(slice(30, 38)).empty() || trimWs(slice(38, 46)).empty() || trimWs(slice(46, 54)).empty()) {
+      if (end == text.size()) break;
+      continue;
+    }
     double x = jsNumberOf(slice(30, 38)), y = jsNumberOf(slice(38, 46)), z = jsNumberOf(slice(46, 54));
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) { if (end == text.size()) break; continue; }
     A a;
@@ -274,6 +282,23 @@ inline std::string_view firstAtomSiteBlock(std::string_view text) {
   }
   return foundAtomSite ? text.substr(blockStart) : text;
 }
+// True iff block contains an actual _entity_poly_seq.* or _pdbx_poly_seq_scheme.* CIF tag line
+// (ignoring comments, quoted values, and column-1 ';' semicolon text fields).
+inline bool hasPolySeqTag(std::string_view block) {
+  const size_t n = block.size();
+  size_t pos = 0;
+  while (pos <= n) {
+    std::string_view raw = nextRawLine(block, pos);
+    if (!raw.empty() && raw[0] == ';') { skipTextField(block, pos); continue; }
+    std::string_view line = trimView(raw);
+    if (ciStartsWith(line, "loop_") && line.size() > 5 && std::isspace((unsigned char)line[5]))   // `loop_ _entity_poly_seq.num` (#172)
+      line = trimView(line.substr(5));
+    if (ciStartsWith(line, "_entity_poly_seq.") ||
+        ciStartsWith(line, "_pdbx_poly_seq_scheme."))
+      return true;
+  }
+  return false;
+}
 inline bool isLoopTerminator(std::string_view line) {
   return line.empty() || line[0] == '#' || line[0] == '_' ||
          ciStartsWith(line, "loop_") || ciStartsWith(line, "data_") ||
@@ -304,8 +329,9 @@ inline void splitFields(std::string_view line, std::vector<std::string_view>& ou
     i = j;
   }
 }
-// Fast zero-alloc decimal float matching jsParseFloat semantics exactly on fallback.
+// Optional mmCIF float. The ordinary decimal path avoids allocation.
 inline double parseFloat(std::string_view sv) {
+  sv = trimView(sv);
   if (sv.empty() || sv == "?" || sv == ".") return NAN;
   if (sv.size() < 64) {
     bool simple = true, anyDigit = false;
@@ -323,15 +349,46 @@ inline double parseFloat(std::string_view sv) {
       buf[sv.size()] = '\0';
       char* end = nullptr;
       double v = std::strtod(buf, &end);
-      if (end == buf + sv.size()) return v;
+      if (end == buf + sv.size()) return std::isfinite(v) ? v : NAN;
     }
   }
-  return jsParseFloat(std::string(sv));
+  // The uncertainty, when present, must follow the mantissa and
+  // precede the exponent. Never join digits on either side of it.
+  const size_t n = sv.size();
+  std::string num;
+  num.reserve(n);
+  size_t i = 0;
+  auto digits = [&] { size_t k = 0; for (; i < n && sv[i] >= '0' && sv[i] <= '9'; ++i, ++k) num += sv[i]; return k; };
+  if (sv[0] == '+' || sv[0] == '-') num += sv[i++];
+  const size_t body = i;
+  size_t seen = digits();
+  if (i < n && sv[i] == '.') { num += sv[i++]; seen += digits(); }
+  bool ok = seen > 0;
+  if (ok && i < n && sv[i] == '(') {
+    size_t k = i + 1;
+    while (k < n && sv[k] >= '0' && sv[k] <= '9') ++k;
+    ok = k > i + 1 && k < n && sv[k] == ')';
+    i = k + 1;
+  }
+  if (ok && i < n && (sv[i] == 'e' || sv[i] == 'E')) {
+    num += sv[i++];
+    if (i < n && (sv[i] == '+' || sv[i] == '-')) num += sv[i++];
+    ok = digits() > 0;
+  }
+  if (ok && i == n) {
+    const double v = std::strtod(num.c_str(), nullptr);
+    return std::isfinite(v) ? v : std::numeric_limits<double>::quiet_NaN();
+  }
+  std::string word(sv.substr(body));
+  for (char& c : word) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+  if (word == "nan" || word == "inf" || word == "infinity") return std::numeric_limits<double>::quiet_NaN();
+  throw std::runtime_error("invalid mmCIF coordinate or occupancy: " + std::string(sv));
 }
 // Fast zero-alloc integer parser matching jsParseInt semantics exactly (exact <= 15 digits).
 inline double parseInt(std::string_view sv) {
-  if (sv.empty() || sv == "?" || sv == ".") return NAN;
   size_t i = 0;
+  while (i < sv.size() && std::isspace((unsigned char)sv[i])) ++i;
+  if (i == sv.size() || sv[i] == '?' || sv[i] == '.') return NAN;
   bool neg = false;
   if (sv[i] == '+' || sv[i] == '-') { neg = sv[i] == '-'; ++i; }
   size_t start = i;
@@ -488,8 +545,9 @@ inline std::map<std::string, std::vector<std::pair<int, std::string>>> parseCifP
     if (ce < 0 || cn < 0 || cm < 0) continue;
     std::set<std::pair<std::string, int>> seen;
     while (pos <= n) {
+      const size_t saved = pos;
       std::string_view line = cif_detail::nextLine(text, pos);
-      if (cif_detail::isLoopTerminator(line)) break;
+      if (cif_detail::isLoopTerminator(line)) { if (saved < n) pos = saved; break; }
       cif_detail::splitFields(line, row);
       if (row.size() < columns.size()) continue;
       const double raw = cif_detail::parseInt(row[cn]);
@@ -515,8 +573,7 @@ inline TemplateStructure residuesFromCif(const std::string& text, const std::str
   // (AF3 counts unresolved residues only where the file lists its sequence; otherwise a chain's i-th residue is its number i.
   // Every residue the file lists counts, before the filter below: AlphaFold 3 reads an ACE cap as the chain's residue 0, 'X')
   std::map<std::string, std::map<std::string, int>> rank;
-  if (block.find("_entity_poly_seq.") == std::string_view::npos &&
-      block.find("_pdbx_poly_seq_scheme.") == std::string_view::npos)
+  if (!cif_detail::hasPolySeqTag(block))
     for (auto& a : parsed)
       if (labelled(a)) { auto& r = rank[a.chain]; a.labelSeq = r.emplace(a.key, (int)r.size() + 1).first->second; }
   // (an atom at occupancy 0 is still an atom of the template, as AlphaFold 3 has it: its template atom mask is 1 for every

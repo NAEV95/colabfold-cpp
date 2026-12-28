@@ -56,12 +56,28 @@ struct LigandSpan {
   int from, count; std::string code; std::vector<CompBond> bonds;
   // Exact IDs of atomised tokens, kept with the span through affinity crops. Never exported as model features.
   std::vector<std::string> atomNames;
+  bool fromUser = false;
 };
 struct ModifiedSpan {
   int from, count; std::string code; int residue;
   std::vector<CompAtom> atoms; std::vector<CompBond> bonds; bool oneToken = false;
   bool standard = false;    // a standard residue rf3 or openbind0 atomised for its ligand bond
 };
+
+// Remap declared bond endpoints addressing a canonically renamed SMILES ligand from AF3 element-counted names
+// (e.g. C1, O1) to the canonical-rank names (chem::canonicallyNamed) used by Boltz-2, IntelliFold-2, and ESMFold2.
+inline void remapSmilesBondAtoms(std::vector<DeclaredBond>& bonds, int polymerChains,
+                                 const std::map<int, std::map<std::string, std::string>>& renames) {
+  if (renames.empty()) return;
+  for (auto& bond : bonds)
+    for (BondEnd* end : {&bond.from, &bond.to}) {
+      if (!end->hasAtom || end->atom.empty()) continue;
+      auto it = renames.find(end->asym - polymerChains);
+      if (it == renames.end()) continue;
+      auto renamed = it->second.find(end->atom);
+      if (renamed != it->second.end()) end->atom = renamed->second;
+    }
+}
 
 struct FeaturiseOptions {
   std::vector<Component> ligands;                 // resolved components (a chain of several: ligandChain)
@@ -925,8 +941,11 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   std::vector<int> ligandStart;
   std::vector<std::string> ligandIdentity;   // (each ligand's entity key, for rf3's bonded units below)
   auto partsOf = [](const Component& l) {
-    return l.residues.empty() ? std::vector<CompPart>{{l.code, 0, (int)l.atoms.size()}} : l.residues;
+    return l.residues.empty() ? std::vector<CompPart>{{l.code, 0, (int)l.atoms.size(), l.glycan, {}, l.type, l.oneLetter, l.fromUser}} : l.residues;
   };
+  std::vector<char> keepOwnConformer(tokens, 0);
+  for (int t = 0; t < polymerTokens; ++t)
+    if (b.residueOfToken[t] >= 0 && residues[b.residueOfToken[t]].modified) keepOwnConformer[t] = 1;
   for (size_t index = 0; index < ligands.size(); ++index) {
     const auto& ligand = ligands[index];
     ++asym;
@@ -934,13 +953,18 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     auto parts = partsOf(ligand);
     const bool oneToken = freeResidue(index);
     for (auto& part : parts) {
-      if (oneToken) { b.ligandSpans.push_back({ligandToken, 1, part.code, {}, {}}); break; }
-      LigandSpan span{ligandToken + part.from, part.count, part.code, {}, {}};
+      if (oneToken) { b.ligandSpans.push_back({ligandToken, 1, part.code, {}, {}, ligand.fromUser || part.fromUser}); break; }
+      LigandSpan span{ligandToken + part.from, part.count, part.code, {}, {}, ligand.fromUser || part.fromUser};
       span.atomNames.reserve(part.count);
       for (int k = 0; k < part.count; ++k) span.atomNames.push_back(ligand.atoms[part.from + k].name);
       for (auto& bd : ligand.bonds)
         if (bd.from >= part.from && bd.from < part.from + part.count) span.bonds.push_back({bd.from - part.from, bd.to - part.from, bd.order});
       b.ligandSpans.push_back(std::move(span));
+    }
+    if (oneToken) {
+      if (ligand.fromUser) keepOwnConformer[ligandToken] = 1;
+    } else {
+      for (size_t atom = 0; atom < ligand.atoms.size(); ++atom) keepOwnConformer[ligandToken + (int)atom] = 1;
     }
     // (the entity is the ligand as the job gives it, before a declared bond takes a leaving atom from one copy: AF3,
     // Protenix and Boltz keep every copy of a job entry one entity - 9sql's seven cacodylates, 9yrb's eight NAGs)
@@ -1388,15 +1412,17 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
           return nullptr;
         };
         const bool both = o.atomizedBackboneBonds == 2;
-        if (!both && nitrogen >= 0 && sameChain(span.residue - 1) && spanOf(span.residue - 1) == nullptr) link(span.from - 1, span.from + nitrogen);
+        if (!both && nitrogen >= 0 && sameChain(span.residue - 1) && spanOf(span.residue - 1) == nullptr)
+          link(span.from - 1, span.from + (span.oneToken ? 0 : nitrogen));
         if (carbon >= 0 && sameChain(span.residue + 1) && (!both || spanOf(span.residue + 1) != nullptr)) {
           const ModifiedSpan* next = spanOf(span.residue + 1);
           int into = 0;
           if (next) {
             into = -1;
-            for (size_t k = 0; k < next->atoms.size(); ++k) if (next->atoms[k].name == (nucleic ? "P" : "N")) { into = (int)k; break; }
+            for (size_t k = 0; k < next->atoms.size(); ++k)
+              if (next->atoms[k].name == (nucleic ? "P" : "N")) { into = next->oneToken ? 0 : (int)k; break; }
           }
-          if (into >= 0) link(span.from + carbon, span.from + span.count + into);
+          if (into >= 0) link(span.from + (span.oneToken ? 0 : carbon), span.from + span.count + into);
         }
       }
     }
@@ -1664,7 +1690,9 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   // a self-MSA is the query once, for the dedupeSelfMsa families: every row the query, one row (featurise.js)
   if (o.queryOnce && sequences > 1) {
     bool self = true;
-    for (size_t at = tokens; at < (size_t)sequences * tokens && self; ++at) self = b.msa[at] == b.msa[at % tokens];
+    for (int row = 1; row < sequences && self; ++row)
+      for (int t = 0; t < polymerTokens && self; ++t)
+        self = b.msa[(size_t)row * tokens + t] == b.msa[t];
     if (self) {
       sequences = 1; b.sequences = 1;
       b.msa.resize(tokens); b.msaMask.resize(tokens); b.deletionMatrix.resize(tokens);
@@ -1745,8 +1773,8 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     // second row goes when it is the query again on every column that is not a modified residue
     if (sequences >= 2) {
       bool same = true;
-      for (int t = 0; t < tokens && same; ++t) {
-        if (t < polymerTokens && b.residueOfToken[t] >= 0 && residues[b.residueOfToken[t]].modified) continue;
+      for (int t = 0; t < polymerTokens && same; ++t) {
+        if (b.residueOfToken[t] >= 0 && residues[b.residueOfToken[t]].modified) continue;
         if (b.msaMask[t] > 0 && b.msaMask[(size_t)tokens + t] > 0) same = b.msa[t] == b.msa[(size_t)tokens + t];
       }
       if (same) {
@@ -1807,8 +1835,9 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   auto overrideConformer = [&](int t, const std::vector<RawConformer>& table) {
     if (share[{ b.asymId[t], b.residueIndex[t] }] > 1) return;
     if (b.aatype[t] < 0 || b.aatype[t] > 30) return;
-    // (boltz2's one-token modified residue reads UNK or N but keeps its own conformer, whole)
-    if (b.residueOfToken[t] >= 0 && residues[b.residueOfToken[t]].modified) return;
+    // Skip modified polymer residues, atomised ligands (including single-atom ions/water whose atom
+    // name matches an UNK backbone atom), and userCCD-overridden components.
+    if (keepOwnConformer[t]) return;
     const RawConformer* entry = nullptr;
     for (auto& e : table) if (std::string(e.residue) == NAMES[b.aatype[t]]) entry = &e;
     if (!entry) return;
@@ -1838,7 +1867,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   if (o.ccdIdealConformers) {
     std::map<std::string, Component> entries;
     for (int t = 0; t < tokens; ++t) {
-      if (share[{ b.asymId[t], b.residueIndex[t] }] > 1 || b.aatype[t] < 0 || b.aatype[t] > 30) continue;
+      if (keepOwnConformer[t] || share[{ b.asymId[t], b.residueIndex[t] }] > 1 || b.aatype[t] < 0 || b.aatype[t] > 30) continue;
       const std::string code = NAMES[b.aatype[t]];
       if (!standardComponentTexts().count(code)) continue;     // (UNK, N, DN, the gap: no entry, the shared conformer kept)
       auto it = entries.find(code);
@@ -1865,6 +1894,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   if (o.esmfold2Conformers) {   // (esmfold2: biohub's ccd.pkl, as-is - a ligand it lists too, one atom a token)
     for (int t = 0; t < tokens; ++t) overrideConformer(t, esmfold2Conformers());
     for (auto& span : b.ligandSpans) {
+      if (span.fromUser) continue;
       const RawConformer* entry = nullptr;
       for (auto& c : esmfold2Conformers()) if (span.code == c.residue) { entry = &c; break; }
       if (!entry) continue;
@@ -1892,6 +1922,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       Uniform& uniform = boltzUniform;
       std::map<std::pair<int, int>, int> drawn;
       for (int t = 0; t < tokens; ++t) {
+        // (a component with its own conformer still takes its draw, so the rotations after it stay as they were)
         if (b.aatype[t] < 0 || b.aatype[t] > 30) continue;
         const RawConformerSet* sets = nullptr;
         for (auto& e : boltz2ConformerSets()) if (std::string(e.residue) == NAMES[b.aatype[t]]) sets = &e;
