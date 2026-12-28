@@ -6,6 +6,7 @@
 #include <chrono>
 #include <climits>
 #include <fstream>
+#include <filesystem>
 #include <mutex>
 #include "run_defaults.h"
 #include "standalone.h"
@@ -800,6 +801,19 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
     lines.push_back(l);
   }
   if (lines.empty()) throw std::runtime_error("no folds in " + run.args.option("batch"));
+  // A .pdb and a .cif with the same stem share confidence and ranking files.
+  std::map<std::string, int> outputStems;
+  for (const auto& line : lines) {
+    if (line.out == "/dev/null") continue;
+    const std::filesystem::path path(line.out);
+    std::string stem = (std::filesystem::weakly_canonical(path.parent_path()) / path.filename()).string();
+    if (stem.size() > 4 && (stem.substr(stem.size() - 4) == ".pdb" || stem.substr(stem.size() - 4) == ".cif"))
+      stem.resize(stem.size() - 4);
+    auto entry = outputStems.emplace(stem, line.number);
+    if (!entry.second)
+      throw std::runtime_error("--batch output conflict between lines " + std::to_string(entry.first->second) +
+                               " and " + std::to_string(line.number) + " at " + stem);
+  }
   FEATURISED = false;
   BATCH_FAILED = 0;
   BATCH_REPORTED = false;

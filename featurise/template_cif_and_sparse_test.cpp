@@ -265,11 +265,17 @@ static void testQuotedPrimesAndTerminators() {
 }
 
 static void testNumericAndAltLocParity() {
-  for (const char* raw : {"?", ".", "", "0", "-0", "1.5", "-2.25e-3", "Infinity", "-Infinity", "NaN", "inf", "0x10", "1e309", "3.5xyz"}) {
+  for (const char* raw : {"?", ".", "", "0", "-0", "1.5", "-2.25e-3", "Infinity", "-Infinity", "NaN", "inf", "1e309"}) {
     const double a = cif_detail::parseFloat(raw);
     const double b = jsParseFloat(raw);
-    if (std::isnan(b)) assert(std::isnan(a));
+    if (!std::isfinite(b)) assert(std::isnan(a));      // (out of range: a missing coordinate)
     else assert(a == b);
+  }
+  assert(cif_detail::parseFloat("1.23(4)") == 1.23 && cif_detail::parseFloat("1.23(4)e2") == 123.0);
+  for (const char* raw : {"0x10", "3.5xyz", "1(2)3"}) {      // (no CIF number: refused, not read as 0, 3.5 and 1)
+    bool threw = false;
+    try { cif_detail::parseFloat(raw); } catch (const std::runtime_error&) { threw = true; }
+    assert(threw);
   }
   for (const char* raw : {"?", ".", "", "0", "42", "-7", "+9", "101A", "12345678901234567", "abc"}) {
     const double a = cif_detail::parseInt(raw);

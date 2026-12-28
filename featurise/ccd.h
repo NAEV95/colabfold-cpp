@@ -52,7 +52,7 @@ struct CompGraph {
   bool hasConformer = false;                       // conformer: every atom's ideal coordinates, else its model ones,
   std::vector<std::array<double, 3>> conformer;    // else none (featurise.h componentStereoCentres; ccd-component.js)
 };
-struct CompPart { std::string code; int from, count; bool glycan = false; CompGraph graph; std::string type, oneLetter; };
+struct CompPart { std::string code; int from, count; bool glycan = false; CompGraph graph; std::string type, oneLetter; bool fromUser = false; };
 struct Component {
   std::string code;
   std::vector<CompAtom> atoms;
@@ -66,6 +66,7 @@ struct Component {
   std::string oneLetter;           // _chem_comp.one_letter_code, "" for ? or absent
   CompGraph graph;
   bool standard = false;           // a standard residue rf3 atomises for its ligand bond (featurise.js)
+  bool fromUser = false;           // read from the job's userCCD
 };
 
 inline std::string trimWs(const std::string& s) {
@@ -114,54 +115,88 @@ inline std::vector<std::string> cifFields(const std::string& line) {
   }
   return out;
 }
+inline std::vector<std::string> splitCifDataBlocks(const std::string& text) {
+  std::vector<size_t> starts;
+  bool inSemi = false;
+  for (size_t at = 0; at < text.size();) {
+    size_t nl = text.find('\n', at);
+    size_t end = nl == std::string::npos ? text.size() : nl;
+    bool semi = at < end && text[at] == ';';
+    if (inSemi) {
+      if (semi) inSemi = false;
+    } else if (semi) {
+      inSemi = true;
+    } else if (end - at >= 5 && text.compare(at, 5, "data_") == 0) {
+      starts.push_back(at);
+    }
+    at = nl == std::string::npos ? text.size() : nl + 1;
+  }
+  std::vector<std::string> out;
+  for (size_t i = 0; i < starts.size(); ++i)
+    out.push_back(text.substr(starts[i], (i + 1 < starts.size() ? starts[i + 1] : text.size()) - starts[i]));
+  return out;
+}
 struct CifLoop { std::vector<std::string> columns; std::vector<std::vector<std::string>> rows; };
 inline CifLoop loopOf(const std::string& text, const std::string& prefix) {
   CifLoop loop;
   std::vector<std::pair<std::string, std::string>> single;
   std::vector<std::string> fields;   // (the row so far: it may run over several lines)
-  bool inHeader = false, inBody = false;
-  for (const auto& line : splitLines(text)) {
-    std::string trimmed = trimWs(line);
+  bool inBody = false, loopHeader = false;
+  auto cell = [&](const std::string& v) {
+    inBody = true;
+    fields.push_back(v);
+    if (fields.size() == loop.columns.size()) { loop.rows.push_back(fields); fields.clear(); }
+  };
+  const auto lines = splitLines(text);
+  for (size_t i = 0; i < lines.size(); ++i) {
+    const std::string& line = lines[i];
+    if (!line.empty() && line[0] == ';') {
+      std::string block = line.substr(1);
+      while (++i < lines.size() && (lines[i].empty() || lines[i][0] != ';')) {
+        if (!block.empty()) block += '\n';
+        block += lines[i];
+      }
+      if (i == lines.size()) throw std::runtime_error(prefix + " has an unterminated mmCIF text field");
+      if (loop.columns.empty()) { loopHeader = false; continue; }
+      if (loopHeader) cell(trimWs(block));
+      else single.emplace_back(loop.columns.back(), trimWs(block));
+      continue;
+    }
+    const auto trimmed = trimWs(line);
+    if (trimmed.empty() || trimmed[0] == '#') continue;
+    const auto keyword = upper(trimmed.substr(0, 5));
+    const bool endWord = trimmed.size() == 5 || (trimmed.size() > 5 && std::isspace((unsigned char)trimmed[5]));
+    if (keyword == "LOOP_" && endWord) {
+      if (!loop.columns.empty()) break;
+      loopHeader = true;
+      continue;
+    }
     if (trimmed.compare(0, prefix.size() + 1, prefix + ".") == 0) {
       if (inBody) break;
-      std::string rest = trimmed.substr(prefix.size() + 1);
-      std::vector<std::string> parts;                       // .split(/\s+/)
-      {
-        size_t i = 0, start = 0;
-        for (; i <= rest.size(); ++i) {
-          if (i == rest.size() || std::isspace((unsigned char)rest[i])) {
-            parts.push_back(rest.substr(start, i - start));
-            while (i < rest.size() && std::isspace((unsigned char)rest[i])) ++i;
-            start = i;
-            if (i == rest.size()) break;
-            --i;
-          }
-        }
-      }
+      const auto parts = cifFields(trimmed.substr(prefix.size() + 1));
+      if (parts.empty()) continue;
       loop.columns.push_back(parts[0]);
       if (parts.size() > 1 && parts[1][0] != '#') {
+        loopHeader = false;
         std::string joined;
-        for (size_t k = 1; k < parts.size(); ++k) joined += (k > 1 ? " " : "") + parts[k];
-        single.emplace_back(parts[0], joined);
+        for (size_t k = 1; k < parts.size() && parts[k][0] != '#'; ++k) {
+          if (k > 1) joined += ' ';
+          joined += parts[k];
+        }
+        single.emplace_back(parts[0], stripQuotes(std::move(joined)));
       }
-      inHeader = true;
       continue;
     }
-    if (!inHeader || trimmed.empty() || trimmed[0] == '#') continue;   // (a blank line or a comment does not end a loop)
-    const std::string keyword = upper(trimmed.substr(0, 5));
-    if (keyword == "LOOP_") {
-      if (inBody) break;
+    if (loop.columns.empty()) {
+      if (trimmed[0] != '_') loopHeader = false;
       continue;
     }
-    if (trimmed[0] == '_' || keyword == "DATA_") break;
-    if (!single.empty()) continue;
-    for (auto& f : cifFields(trimmed)) {
+    if (trimmed[0] == '_' || keyword == "DATA_" || (keyword == "STOP_" && endWord)) break;
+    for (const auto& f : cifFields(trimmed)) {
       if (f[0] == '#') break;
-      fields.push_back(stripQuotes(f));
+      if (!loopHeader) { single.emplace_back(loop.columns.back(), stripQuotes(f)); break; }
+      cell(stripQuotes(f));
     }
-    inBody = true;
-    if (fields.size() > loop.columns.size()) break;
-    if (fields.size() == loop.columns.size()) { loop.rows.push_back(fields); fields.clear(); }
   }
   if (!fields.empty())
     throw std::runtime_error(prefix + " row " + std::to_string(loop.rows.size() + 1) + " does not have one value for each of the " + std::to_string(loop.columns.size()) + " columns");
@@ -170,27 +205,71 @@ inline CifLoop loopOf(const std::string& text, const std::string& prefix) {
     for (auto& item : loop.columns) {
       std::string v;
       for (auto& [k, val] : single) if (k == item) { v = val; break; }
-      row.push_back(stripQuotes(v));
+      row.push_back(std::move(v));   // Quotes in a semicolon field are literal.
     }
     loop.rows.push_back(row);
   }
   return loop;
 }
-// text.match(/<key>\s+(\S+)/)?.[1]?.replace(/['"]/g, ""); "" when absent
+// Read a scalar value outside comments, loop headers and unrelated text fields.
 inline std::string cifValue(const std::string& text, const std::string& key) {
-  size_t at = 0;
-  while ((at = text.find(key, at)) != std::string::npos) {
-    size_t i = at + key.size();
-    size_t ws = i;
-    while (i < text.size() && std::isspace((unsigned char)text[i])) ++i;
-    if (i > ws && i < text.size()) {
-      size_t j = i;
-      while (j < text.size() && !std::isspace((unsigned char)text[j])) ++j;
-      std::string v;
-      for (char c : text.substr(i, j - i)) if (c != '\'' && c != '"') v += c;
-      return v;
+  const auto lines = splitLines(text);
+  enum State { Top, LoopHeader, LoopBody } state = Top;
+  bool inSemi = false;
+  for (size_t li = 0; li < lines.size(); ++li) {
+    const std::string& line = lines[li];
+    const bool semi = !line.empty() && line[0] == ';';
+    if (inSemi) {
+      if (semi) inSemi = false;
+      continue;
     }
-    at += 1;
+    if (semi) {
+      inSemi = true;
+      if (state == LoopHeader) state = LoopBody;
+      continue;
+    }
+    std::string trimmed = trimWs(line);
+    if (trimmed.empty() || trimmed[0] == '#') continue;
+    const std::string keyword = upper(trimmed.substr(0, 5));
+    const bool isLoop = keyword == "LOOP_" && (trimmed.size() == 5 || std::isspace((unsigned char)trimmed[5]));
+    if (isLoop) { state = LoopHeader; continue; }
+    if (keyword == "DATA_") { state = Top; continue; }
+    if (trimmed[0] != '_') {
+      if (state == LoopHeader) state = LoopBody;
+      continue;
+    }
+    std::vector<std::string> fields;
+    for (auto& f : cifFields(trimmed)) {
+      if (f[0] == '#') break;
+      fields.push_back(f);
+    }
+    if (fields.empty()) continue;
+    if (state == LoopHeader && fields.size() == 1) continue;
+    state = Top;
+    if (fields[0] != key) continue;
+    if (fields.size() >= 2) return stripQuotes(fields[1]);
+    for (size_t nj = li + 1; nj < lines.size(); ++nj) {
+      const std::string& next = lines[nj];
+      if (!next.empty() && next[0] == ';') {
+        std::string block = next.substr(1);
+        bool closed = false;
+        for (size_t nk = nj + 1; nk < lines.size(); ++nk) {
+          if (!lines[nk].empty() && lines[nk][0] == ';') { closed = true; break; }
+          if (!block.empty()) block += '\n';
+          block += lines[nk];
+        }
+        if (!closed) throw std::runtime_error(key + " has an unterminated mmCIF semicolon text block");
+        return trimWs(block);
+      }
+      std::string nextTrimmed = trimWs(next);
+      if (nextTrimmed.empty() || nextTrimmed[0] == '#') continue;
+      const std::string nextKw = upper(nextTrimmed.substr(0, 5));
+      const bool nextLoop = nextKw == "LOOP_" && (nextTrimmed.size() == 5 || std::isspace((unsigned char)nextTrimmed[5]));
+      if (nextTrimmed[0] == '_' || nextLoop || nextKw == "DATA_") break;
+      auto nextFields = cifFields(nextTrimmed);
+      if (!nextFields.empty() && nextFields[0][0] != '#') return stripQuotes(nextFields[0]);
+      break;
+    }
   }
   return "";
 }
@@ -380,10 +459,11 @@ inline Component ligandChain(const std::vector<Component>& components) {
   Component out;
   for (auto& comp : components) {
     int from = (int)out.atoms.size();
-    out.residues.push_back({comp.code, from, (int)comp.atoms.size(), comp.glycan, comp.graph, comp.type, comp.oneLetter});
+    out.residues.push_back({comp.code, from, (int)comp.atoms.size(), comp.glycan, comp.graph, comp.type, comp.oneLetter, comp.fromUser});
     out.atoms.insert(out.atoms.end(), comp.atoms.begin(), comp.atoms.end());
     for (auto& b : comp.bonds) out.bonds.push_back({b.from + from, b.to + from, b.order});
     out.code += (out.code.empty() ? "" : "-") + comp.code;
+    out.fromUser |= comp.fromUser;
   }
   return out;
 }
@@ -539,9 +619,13 @@ inline const CcdFile& ccdFile(const std::string& path) {
     mapped = f.size != 0;
   }
   std::string last; size_t lastAt = 0;
+  bool inText = false;
   for (size_t i = 0; i + 5 <= f.size;) {
-    if ((i == 0 || f.data[i - 1] == '\n') && std::memcmp(f.data + i, "data_", 5) == 0) {
-      size_t e = i + 5; while (e < f.size && f.data[e] != '\n' && f.data[e] != '\r' && f.data[e] != ' ') ++e;
+    const bool start = i == 0 || f.data[i - 1] == '\n';
+    if (start && f.data[i] == ';') inText = !inText;
+    if (start && !inText && std::memcmp(f.data + i, "data_", 5) == 0) {
+      size_t e = i + 5;
+      while (e < f.size && f.data[e] != ' ' && (unsigned)((unsigned char)f.data[e] - '\t') > 4) ++e;
       if (!last.empty()) f.at[last] = {lastAt, i};
       last = std::string(f.data + i + 5, e - i - 5); lastAt = i;
       i = e;

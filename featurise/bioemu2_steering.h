@@ -5,6 +5,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <deque>
 #include <map>
 #include <set>
@@ -592,7 +593,13 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
   T.ints["symmetric_chain_index"] = rows2(symA, symB);
   auto excl = g.nonbondedExclusions();
   std::vector<int> cross, ikey;
-  for (auto& [a, b] : excl) if (chain[a] != chain[b]) cross.push_back(a * nPad + b);
+  ikey.reserve(excl.size());
+  for (auto [a, b] : excl) {
+    const int64_t key = int64_t(a) * nPad + b;
+    if (key > INT32_MAX) throw std::runtime_error("BioEmu2: bonded pair key exceeds the int32 steering table range");
+    ikey.push_back((int)key);
+    if (chain[a] != chain[b]) cross.push_back((int)key);
+  }
   T.ints["interchain_bonded_pair_key"] = cross;
   std::vector<int> interMask(nPad, 0);
   for (int a = 0; a < nPad; ++a) interMask[a] = pad[a] && sizes[chain[a]] > 1 ? 1 : 0;
@@ -605,7 +612,6 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
     eligible[a] = protein || nucleic ? 1 : 0;
   }
   T.ints["polymer_steric_atom_mask"] = eligible;
-  for (auto& [a, b] : excl) ikey.push_back(a * nPad + b);
   T.ints["polymer_bonded_pair_key"] = ikey;
   std::vector<int> la, lb;
   for (auto& [a, b] : excl)
