@@ -760,8 +760,13 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
         }
         if (!protein && o.modifiedNucleotideKeepsOp3)   // (intellifold2, chai1: a modified nucleotide keeps its OP3)
           for (auto& a : source.atoms) if (a.name == "OP3") a.leaving = false;
+        // (chai-1 drops protein terminal OXT/OXT' on modified residues too - `chaiConformers` / `terminalAtoms == 2`,
+        // matching shared/af3/featurise/featurise.js dropsProteinTerminal)
+        const bool dropsProteinTerminal = protein && (o.chaiConformers || o.terminalAtoms == 2);
+        if (dropsProteinTerminal)
+          for (auto& a : source.atoms) if (a.name == "OXT" || a.name == "OXT'") a.leaving = true;
         const bool endsHere = o.modifiedTerminalLast ? at == (int)chain.size() - 1 : (protein ? at == (int)chain.size() - 1 : at == 0);
-        r.modification = polymerResidue(source, endsHere && !dropsTerminal
+        r.modification = polymerResidue(source, endsHere && !dropsTerminal && !dropsProteinTerminal
                                         && !o.modifiedAsOneToken && !o.modifiedLeavingAtEnds, protein ? "OXT" : "OP3");   // (boltz2: no terminal atom - featurise.js)
       }
       char parent = r.modified && !o.typedQueryRow ? parentLetter(r.modification.parent, kinds[ci]) : 0;
