@@ -20,6 +20,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "featurise.h"
@@ -57,89 +58,193 @@ inline std::vector<int> boltzAffinityCrop(const Batch& b, const std::vector<floa
     throw std::runtime_error("--affinity-coords holds " + std::to_string(coords.size()) + " floats where " +
                              std::to_string(T) + " tokens x " + std::to_string(D) + " atoms x 3 want " + std::to_string((size_t)T * D * 3));
   const std::vector<int>& asym = b.outputAsymId.size() == (size_t)T ? b.outputAsymId : b.asymId;
-  std::vector<char> binder(T, 0);
+  std::vector<char> binder((size_t)T, 0);
+  std::vector<int> binderToks;
   bool anyBinder = false, anyReceptor = false;
   for (int t = 0; t < T; ++t) {
+    if (!b.isLigand[t] && !b.isDna[t] && !b.isRna[t]) anyReceptor = true;
     if (asym[t] != binderAsym) continue;
     if (!b.isLigand[t]) throw std::runtime_error("Boltz-2 predicts the affinity of a ligand: the binder chain is a polymer");
-    binder[t] = 1; anyBinder = true;
+    binder[t] = 1;
+    binderToks.push_back(t);
+    anyBinder = true;
   }
   if (!anyBinder) throw std::runtime_error("--affinity-binder names no chain of this fold");
-  for (int t = 0; t < T; ++t) if (!b.isLigand[t] && !b.isDna[t] && !b.isRna[t]) anyReceptor = true;
   if (!anyReceptor) throw std::runtime_error("Boltz-2's affinity head reads a protein receptor: this fold has none");
+
+  auto matchesAtomName = [&](size_t flat, const char* want, int wantLen) -> bool {
+    const int* const p = b.refAtomNameChars.data() + flat * 4u;
+    int k = 0;
+    for (int c = 0; c < 4; ++c) {
+      const int v = p[c];
+      if (!v) continue;
+      if (k >= wantLen || (char)(v + 32) != want[k]) return false;
+      ++k;
+    }
+    return k == wantLen;
+  };
+
   // Standard residues use CA or C1'. A modified residue uses its first retained atom (atom_center = 0).
-  std::vector<float> centre((size_t)T * 3);
-  std::vector<int> atoms(T, 0);
+  std::vector<float> cx((size_t)T), cy((size_t)T), cz((size_t)T);
+  std::vector<int> atoms((size_t)T, 0);
+  const float* const refMask = b.refMask.data();
+  const float* const coordPtr = coords.data();
+  const bool hasMod = !b.isModified.empty();
   for (int t = 0; t < T; ++t) {
     int at = -1, live = 0;
-    const bool firstAtom = b.isLigand[t] || (!b.isModified.empty() && b.isModified[t]);
-    const std::string want = firstAtom ? "" : (b.isDna[t] || b.isRna[t]) ? "C1'" : "CA";
+    const bool firstAtom = b.isLigand[t] || (hasMod && b.isModified[t]);
+    const bool nuc = !firstAtom && (b.isDna[t] || b.isRna[t]);
+    const char* const want = firstAtom ? "" : nuc ? "C1'" : "CA";
+    const int wantLen = firstAtom ? 0 : nuc ? 3 : 2;
+    const size_t rowBase = (size_t)t * (size_t)D;
     for (int a = 0; a < D; ++a) {
-      const size_t flat = (size_t)t * D + a;
-      if (!(b.refMask[flat] > 0)) continue;
+      const size_t flat = rowBase + (size_t)a;
+      if (!(refMask[flat] > 0.f)) continue;
       ++live;
-      if (at < 0 && (want.empty() || atomNameAt(b, flat) == want)) at = a;
+      if (at < 0 && (wantLen == 0 || matchesAtomName(flat, want, wantLen))) at = a;
     }
-    if (at < 0) throw std::runtime_error("token " + std::to_string(t) + " has no " + (want.empty() ? "atom" : want) + " to centre the affinity crop on");
+    if (at < 0) throw std::runtime_error("token " + std::to_string(t) + " has no " + (wantLen == 0 ? "atom" : want) + " to centre the affinity crop on");
     atoms[t] = live;
-    for (int k = 0; k < 3; ++k) centre[(size_t)t * 3 + k] = coords[((size_t)t * D + at) * 3 + k];
+    const size_t cOff = (rowBase + (size_t)at) * 3u;
+    cx[t] = coordPtr[cOff]; cy[t] = coordPtr[cOff + 1]; cz[t] = coordPtr[cOff + 2];
   }
-  // the distance to the binder (float32 throughout, as numpy computes it), and the tokens nearest first
-  std::vector<float> dist(T);
+
+  // Distance to the binder (float32 throughout, as numpy computes it), and tokens nearest first.
+  // sqrtf is monotone on [0, +Inf] and std::min(best, NaN) == best, so min-over-squared-dist + one sqrtf is 0-ULP identical.
+  const size_t B = binderToks.size();
+  std::vector<float> bx(B), by(B), bz(B);
+  for (size_t j = 0; j < B; ++j) {
+    const int l = binderToks[j];
+    bx[j] = cx[l]; by[j] = cy[l]; bz[j] = cz[l];
+  }
+  std::vector<float> dist((size_t)T);
   for (int t = 0; t < T; ++t) {
-    float best = INFINITY;
-    for (int l = 0; l < T; ++l) {
-      if (!binder[l]) continue;
-      float s = 0;
-      for (int k = 0; k < 3; ++k) { float d = centre[(size_t)t * 3 + k] - centre[(size_t)l * 3 + k]; s += d * d; }
-      best = std::min(best, std::sqrt(s));
+    const float tx = cx[t], ty = cy[t], tz = cz[t];
+    float bestS = INFINITY;
+    for (size_t j = 0; j < B; ++j) {
+      const float dx = tx - bx[j], dy = ty - by[j], dz = tz - bz[j];
+      const float s = (dx * dx + dy * dy) + dz * dz;
+      bestS = std::min(bestS, s);
     }
-    dist[t] = best;
+    dist[t] = std::sqrt(bestS);
   }
-  std::vector<int> order(T);
+  std::vector<int> order((size_t)T);
   for (int t = 0; t < T; ++t) order[t] = t;
   std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return dist[x] < dist[y]; });
+
+  // Index tokens per chain once in O(T) into CSR arrays.
+  std::unordered_map<int, int> asymToCid;
+  asymToCid.reserve(32);
+  std::vector<int> tokCid((size_t)T), chainCounts;
+  int lastAsym = 0, lastCid = -1;
+  for (int t = 0; t < T; ++t) {
+    const int aId = asym[t];
+    int cid;
+    if (lastCid >= 0 && aId == lastAsym) {
+      cid = lastCid;
+    } else {
+      auto [it, inserted] = asymToCid.emplace(aId, (int)chainCounts.size());
+      if (inserted) chainCounts.push_back(0);
+      cid = it->second;
+      lastAsym = aId;
+      lastCid = cid;
+    }
+    tokCid[t] = cid;
+    ++chainCounts[(size_t)cid];
+  }
+  const size_t nChains = chainCounts.size();
+  std::vector<int> chainOff(nChains + 1, 0);
+  for (size_t c = 0; c < nChains; ++c) chainOff[c + 1] = chainOff[c] + chainCounts[c];
+  std::vector<int> chainWrite = chainOff;
+  std::vector<int> chainToks((size_t)T), posInChain((size_t)T);
+  std::vector<int64_t> chainRes((size_t)T);
+  for (int t = 0; t < T; ++t) {
+    const int pos = chainWrite[(size_t)tokCid[t]]++;
+    chainToks[(size_t)pos] = t;
+    chainRes[(size_t)pos] = b.residueIndex[t];
+    posInChain[t] = pos;
+  }
+  std::vector<uint8_t> chainSorted(nChains, 1);
+  for (size_t c = 0; c < nChains; ++c) {
+    for (int p = chainOff[c] + 1; p < chainOff[c + 1]; ++p) {
+      if (chainRes[(size_t)p] < chainRes[(size_t)(p - 1)]) { chainSorted[c] = 0; break; }
+    }
+  }
+
   const int NEIGHBOURHOOD = 10, MAX_TOKENS = 256, MAX_ATOMS = 2048, MAX_PROTEIN = 200;
-  std::set<int> cropped, croppedProtein;
+  std::vector<uint8_t> inCropped((size_t)T, 0);
+  std::vector<int> take, fresh;
+  take.reserve(32);
+  fresh.reserve(32);
+  int croppedCount = 0, croppedProteinCount = 0;
   int64_t totalAtoms = 0;
   for (int idx : order) {
-    std::vector<int> chain;
-    for (int t = 0; t < T; ++t) if (asym[t] == asym[idx]) chain.push_back(t);
-    std::vector<int> take;
-    if ((int)chain.size() <= NEIGHBOURHOOD) take = chain;
-    else {
+    const int cid = tokCid[idx];
+    const int beg = chainOff[(size_t)cid], end = chainOff[(size_t)cid + 1], cLen = end - beg;
+    int takeBeg = beg, takeEnd = end;
+    bool useRange = true;
+    if (cLen > NEIGHBOURHOOD) {
       // the query token's residue, then its neighbours one residue each side at a time, inside +-10 residues
       const int64_t r = b.residueIndex[idx];
-      auto window = [&](int64_t lo, int64_t hi) {
-        std::vector<int> w;
-        for (int t : chain) {
-          const int64_t ri = b.residueIndex[t];
-          if (ri >= lo && ri <= hi) w.push_back(t);
+      if (chainSorted[(size_t)cid]) {
+        int pLo = posInChain[idx], pHi = pLo + 1;
+        while (pLo > beg && chainRes[(size_t)(pLo - 1)] >= r) --pLo;
+        while (pHi < end && chainRes[(size_t)pHi] <= r) ++pHi;
+        for (int64_t lo = r, hi = r; pHi - pLo < NEIGHBOURHOOD;) {
+          if (r - lo >= NEIGHBOURHOOD)   // (Boltz's loop would never end here: refused rather than hung)
+            throw std::runtime_error("the affinity crop finds fewer than 10 tokens within 10 residues of token " + std::to_string(idx));
+          --lo; ++hi;
+          while (pLo > beg && chainRes[(size_t)(pLo - 1)] >= lo) --pLo;
+          while (pHi < end && chainRes[(size_t)pHi] <= hi) ++pHi;
         }
-        return w;
-      };
-      take = window(r, r);
-      for (int64_t lo = r, hi = r; (int)take.size() < NEIGHBOURHOOD;) {
-        if (r - lo >= NEIGHBOURHOOD)   // (Boltz's loop would never end here: refused rather than hung)
-          throw std::runtime_error("the affinity crop finds fewer than 10 tokens within 10 residues of token " + std::to_string(idx));
-        --lo; ++hi;
-        take = window(lo, hi);
+        takeBeg = pLo; takeEnd = pHi;
+      } else {
+        useRange = false;
+        auto fillWindow = [&](int64_t lo, int64_t hi) {
+          take.clear();
+          for (int p = beg; p < end; ++p) {
+            const int64_t ri = chainRes[(size_t)p];
+            if (ri >= lo && ri <= hi) take.push_back(chainToks[(size_t)p]);
+          }
+        };
+        fillWindow(r, r);
+        for (int64_t lo = r, hi = r; (int)take.size() < NEIGHBOURHOOD;) {
+          if (r - lo >= NEIGHBOURHOOD)
+            throw std::runtime_error("the affinity crop finds fewer than 10 tokens within 10 residues of token " + std::to_string(idx));
+          --lo; ++hi;
+          fillWindow(lo, hi);
+        }
       }
     }
-    std::vector<int> fresh;
+    fresh.clear();
     int64_t freshAtoms = 0;
-    for (int t : take) if (!cropped.count(t)) { fresh.push_back(t); freshAtoms += atoms[t]; }
-    std::set<int> protein = croppedProtein;
-    for (int t : fresh) if (!b.isLigand[t]) protein.insert(t);
-    if ((int)fresh.size() > MAX_TOKENS - (int)cropped.size() || totalAtoms + freshAtoms > MAX_ATOMS || (int)protein.size() > MAX_PROTEIN) break;
-    cropped.insert(fresh.begin(), fresh.end());
+    int freshProt = 0;
+    auto inspect = [&](int t) {
+      if (!inCropped[t]) {
+        fresh.push_back(t);
+        freshAtoms += atoms[t];
+        if (!b.isLigand[t]) ++freshProt;
+      }
+    };
+    if (useRange) {
+      for (int p = takeBeg; p < takeEnd; ++p) inspect(chainToks[(size_t)p]);
+    } else {
+      for (int t : take) inspect(t);
+    }
+    if ((int)fresh.size() > MAX_TOKENS - croppedCount || totalAtoms + freshAtoms > MAX_ATOMS ||
+        croppedProteinCount + freshProt > MAX_PROTEIN) break;
+    for (int t : fresh) inCropped[t] = 1;
+    croppedCount += (int)fresh.size();
     totalAtoms += freshAtoms;
-    croppedProtein = protein;
+    croppedProteinCount += freshProt;
   }
-  for (int t = 0; t < T; ++t)
-    if (binder[t] && !cropped.count(t))
+  for (int l : binderToks)
+    if (!inCropped[l])
       throw std::runtime_error("the binder does not fit Boltz-2's affinity crop (256 tokens, 2,048 atoms)");
-  return std::vector<int>(cropped.begin(), cropped.end());
+  std::vector<int> out;
+  out.reserve((size_t)croppedCount);
+  for (int t = 0; t < T; ++t) if (inCropped[t]) out.push_back(t);
+  return out;
 }
 
 // Affinity crops keep the original residue numbers. Resolve end-to-end bonds
