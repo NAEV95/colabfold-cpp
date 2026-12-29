@@ -58,14 +58,12 @@ inline std::vector<int> boltzAffinityCrop(const Batch& b, const std::vector<floa
     throw std::runtime_error("--affinity-coords holds " + std::to_string(coords.size()) + " floats where " +
                              std::to_string(T) + " tokens x " + std::to_string(D) + " atoms x 3 want " + std::to_string((size_t)T * D * 3));
   const std::vector<int>& asym = b.outputAsymId.size() == (size_t)T ? b.outputAsymId : b.asymId;
-  std::vector<char> binder((size_t)T, 0);
   std::vector<int> binderToks;
   bool anyBinder = false, anyReceptor = false;
   for (int t = 0; t < T; ++t) {
     if (!b.isLigand[t] && !b.isDna[t] && !b.isRna[t]) anyReceptor = true;
     if (asym[t] != binderAsym) continue;
     if (!b.isLigand[t]) throw std::runtime_error("Boltz-2 predicts the affinity of a ligand: the binder chain is a polymer");
-    binder[t] = 1;
     binderToks.push_back(t);
     anyBinder = true;
   }

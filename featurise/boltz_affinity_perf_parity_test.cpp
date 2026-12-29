@@ -235,7 +235,28 @@ int main() {
     }
     checkParity(fx, "fuzz_parity");
   }
-  std::printf("Fuzz parity (80 randomized/edge topologies): 0 DIFFS\n");
+  {
+    // Edge cases: INT_MIN residueIndex, NaN/+Inf/-Inf on binder tokens, empty isModified, T==0, D==0.
+    auto fxMin = makeFixture(2, 25, 4, 12345, false, false);
+    for (int t = 0; t < 25; ++t) fxMin.b.residueIndex[t] = INT_MIN + t;
+    fxMin.b.isModified.clear();
+    checkParity(fxMin, "int_min_and_empty_isModified");
+
+    auto fxInfBinder = makeFixture(2, 20, 4, 67890, false, false);
+    const int bStart = 40;
+    fxInfBinder.coords[((size_t)bStart * (size_t)fxInfBinder.b.dense) * 3u] = std::numeric_limits<float>::quiet_NaN();
+    fxInfBinder.coords[((size_t)(bStart + 1) * (size_t)fxInfBinder.b.dense) * 3u] = std::numeric_limits<float>::infinity();
+    fxInfBinder.coords[((size_t)(bStart + 2) * (size_t)fxInfBinder.b.dense) * 3u] = -std::numeric_limits<float>::infinity();
+    checkParity(fxInfBinder, "nan_inf_binder_tokens");
+
+    Built fxT0; fxT0.b.tokens = 0; fxT0.b.dense = 4; fxT0.binderAsym = 1;
+    checkParity(fxT0, "T_zero");
+
+    Built fxD0 = makeFixture(1, 5, 1, 999, false, false);
+    fxD0.b.dense = 0; fxD0.b.refMask.clear(); fxD0.b.refAtomNameChars.clear(); fxD0.coords.clear();
+    checkParity(fxD0, "D_zero");
+  }
+  std::printf("Fuzz parity (80 randomized + 4 extra edge topologies): 0 DIFFS\n");
 
   // 2. Paired ABBA benchmark across realistic Boltz-2 affinity workloads.
   struct Bench { const char* name; int ch, rPer, lig; };
