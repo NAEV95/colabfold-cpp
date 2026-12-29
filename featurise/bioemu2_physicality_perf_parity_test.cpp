@@ -526,7 +526,14 @@ SynthCase buildSyntheticProtein(int nChains, int resPerChain, bool adversarial) 
     coords.push_back({70.0, 70.0, 70.0});
     names.push_back("SG"); labels.push_back("CYS"); resIdx.push_back(201); modelPos.push_back(201); asym.push_back(1); elem.push_back(16);
     coords.push_back({71.95, 70.0, 70.0});
-    // Ligand + MSE residue (C-SE bond)
+    // CYS pair with < 2.0 pair plus a third partner in (2.0, 2.25] (exercises partner counting outside d < 4.0)
+    names.push_back("SG"); labels.push_back("CYS"); resIdx.push_back(210); modelPos.push_back(210); asym.push_back(0); elem.push_back(16);
+    coords.push_back({80.0, 80.0, 80.0});
+    names.push_back("SG"); labels.push_back("CYS"); resIdx.push_back(211); modelPos.push_back(211); asym.push_back(1); elem.push_back(16);
+    coords.push_back({81.90, 80.0, 80.0});
+    names.push_back("SG"); labels.push_back("CYS"); resIdx.push_back(212); modelPos.push_back(212); asym.push_back(0); elem.push_back(16);
+    coords.push_back({84.05, 80.0, 80.0});  // 2.15 A from res 211 (d^2 = 4.6225 in (4.0, 5.0625])
+    // Ligand + MSE residue (C-SE bond at 2.1 A > 2.0 to exercise wHi > 2.0 branch)
     const int lig = (int)names.size();
     names.push_back("C1"); labels.push_back("LIG"); resIdx.push_back(300); modelPos.push_back(300); asym.push_back(0); elem.push_back(6);
     coords.push_back({50.2, 50.0, 50.0});
@@ -534,7 +541,7 @@ SynthCase buildSyntheticProtein(int nChains, int resPerChain, bool adversarial) 
     names.push_back("CE"); labels.push_back("MSE"); resIdx.push_back(301); modelPos.push_back(301); asym.push_back(0); elem.push_back(6);
     coords.push_back({90.0, 90.0, 90.0});
     names.push_back("SE"); labels.push_back("MSE"); resIdx.push_back(301); modelPos.push_back(301); asym.push_back(0); elem.push_back(34);
-    coords.push_back({92.0, 90.0, 90.0});
+    coords.push_back({92.1, 90.0, 90.0});
     bonds.push_back({mse, mse + 1});
     declared.push_back({base, base + 1});
     (void)lig;

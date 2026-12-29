@@ -163,6 +163,41 @@ struct StdTables {
   std::array<uint64_t, 20> refNonBbMask{};
   std::array<std::vector<std::pair<uint16_t, uint16_t>>, 20> refSideIds;
 
+  StdTables() {
+    const auto& refs = references();
+    names = {"N", "CA", "C", "O", "OXT", "SG"};
+    for (const auto& r : refs)
+      for (const auto& nm : r.atoms) names.push_back(nm);
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    // Standard 20 AA heavy atom names + OXT are ~37 distinct strings (< 64 for uint64_t bitmask).
+    if (names.size() > 64) throw std::runtime_error("bioemu2 physicality: too many standard atom names");
+    byName.reserve(names.size() * 2);
+    for (size_t i = 0; i < names.size(); ++i) byName.emplace(names[i], (uint16_t)i);
+    idN = byName.at("N");
+    idCA = byName.at("CA");
+    idC = byName.at("C");
+    idO = byName.at("O");
+    idOXT = byName.at("OXT");
+    idSG = byName.at("SG");
+    for (size_t i = 0; i < 20; ++i) {
+      uint64_t m = 0, nb = 0;
+      for (const auto& nm : refs[i].atoms) {
+        const uint16_t id = byName.at(nm);
+        m |= (1ULL << id);
+        if (!isBackboneAtom(nm)) nb |= (1ULL << id);
+      }
+      refAtomMask[i] = m;
+      refNonBbMask[i] = nb;
+      refSideIds[i].reserve(refs[i].side.size());
+      for (const auto& [a, b] : refs[i].side) refSideIds[i].push_back({byName.at(a), byName.at(b)});
+    }
+  }
+  StdTables(const StdTables&) = delete;
+  StdTables& operator=(const StdTables&) = delete;
+  StdTables(StdTables&&) = delete;
+  StdTables& operator=(StdTables&&) = delete;
+
   uint16_t lookup(std::string_view nm) const {
     auto it = byName.find(nm);
     return it == byName.end() ? NONE : it->second;
@@ -170,38 +205,7 @@ struct StdTables {
 };
 
 inline const StdTables& stdTables() {
-  static const StdTables tbl = [] {
-    StdTables t;
-    const auto& refs = references();
-    t.names = {"N", "CA", "C", "O", "OXT", "SG"};
-    for (const auto& r : refs)
-      for (const auto& nm : r.atoms) t.names.push_back(nm);
-    std::sort(t.names.begin(), t.names.end());
-    t.names.erase(std::unique(t.names.begin(), t.names.end()), t.names.end());
-    // Standard 20 AA heavy atom names + OXT are ~37 distinct strings (< 64 for uint64_t bitmask).
-    if (t.names.size() > 64) throw std::runtime_error("bioemu2 physicality: too many standard atom names");
-    t.byName.reserve(t.names.size() * 2);
-    for (size_t i = 0; i < t.names.size(); ++i) t.byName.emplace(t.names[i], (uint16_t)i);
-    t.idN = t.byName.at("N");
-    t.idCA = t.byName.at("CA");
-    t.idC = t.byName.at("C");
-    t.idO = t.byName.at("O");
-    t.idOXT = t.byName.at("OXT");
-    t.idSG = t.byName.at("SG");
-    for (size_t i = 0; i < 20; ++i) {
-      uint64_t m = 0, nb = 0;
-      for (const auto& nm : refs[i].atoms) {
-        const uint16_t id = t.byName.at(nm);
-        m |= (1ULL << id);
-        if (!isBackboneAtom(nm)) nb |= (1ULL << id);
-      }
-      t.refAtomMask[i] = m;
-      t.refNonBbMask[i] = nb;
-      t.refSideIds[i].reserve(refs[i].side.size());
-      for (const auto& [a, b] : refs[i].side) t.refSideIds[i].push_back({t.byName.at(a), t.byName.at(b)});
-    }
-    return t;
-  }();
+  static const StdTables tbl;
   return tbl;
 }
 
